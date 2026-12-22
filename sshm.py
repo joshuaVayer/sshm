@@ -19,7 +19,7 @@ import sys
 import time
 from pathlib import Path
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 CONFIG_DIR = Path(os.environ.get("SSHM_HOME", Path.home() / ".config" / "sshm"))
 DB_FILE = CONFIG_DIR / "hosts.json"
 LOG_FILE = CONFIG_DIR / "log.jsonl"
@@ -193,9 +193,45 @@ def log(entry):
         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
-def approve(details):
+# réglages ssh qui lancent un programme ou élargissent l'accès : toujours affichés
+SENSITIVE = ("proxycommand", "remotecommand", "knownhostscommand",
+             "localforward", "remoteforward", "dynamicforward")
+
+
+def destination(args, depth=0):
+    """Ce que ssh fera réellement de ces arguments, ~/.ssh/config compris, rebonds inclus."""
+    if depth > 5:
+        die("Trop de rebonds imbriqués dans la configuration SSH")
+    try:
+        res = subprocess.run(["ssh", "-G", *args[1:]], stdin=subprocess.DEVNULL, capture_output=True,
+                             encoding="utf-8", errors="replace", timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        die(f"Destination invérifiable, connexion refusée : {e}")
+    if res.returncode != 0:
+        die(f"Destination invérifiable, connexion refusée : {res.stderr.strip()}")
+    conf = {}
+    for line in res.stdout.splitlines():
+        key, _, value = line.partition(" ")
+        conf.setdefault(key, []).append(value)
+    first = lambda key: conf.get(key, ["none"])[0]
+    lines = [f"{'  ' * depth}{'rebond ' if depth else ''}{first('user')}@{first('hostname')}:{first('port')}"]
+    keys = SENSITIVE + (("localcommand",) if first("permitlocalcommand") == "yes" else ())
+    lines += [f"⚠ {k} : {v}" for k in keys for v in conf.get(k, []) if v != "none"]
+    if first("forwardagent") not in ("no", "none"):
+        lines.append("⚠ forwardagent : le serveur pourra utiliser tes clés")
+    if first("stricthostkeychecking") in ("no", "off", "false"):
+        lines.append("⚠ identité du serveur non vérifiée")
+    if first("proxyjump") != "none":
+        # shortcut: un -F passé à la main n'est pas suivi pour les rebonds, il reste visible dans la commande
+        for hop in first("proxyjump").split(","):
+            lines.append(destination(["ssh", hop if hop.startswith("ssh://") else f"ssh://{hop}"], depth + 1))
+    return "\n".join(lines)
+
+
+def approve(details, *targets):
     """Bloque tant que l'utilisateur n'a pas cliqué « Autoriser » ; tout autre cas = refus.
 
+    `targets` : arguments ssh dont la destination réelle est affichée, puis revérifiée après le clic.
     Renvoie l'identifiant de la demande dans le journal.
     """
     motif = " ".join(MOTIF.split())  # une seule ligne : le motif ne peut pas imiter la suite du texte
@@ -203,7 +239,14 @@ def approve(details):
         if not sys.stdin.isatty():
             die('Motif obligatoire : sshm -m "<pourquoi cette connexion>" <commande sshm...>', 2)
         motif = "(aucun, lancé depuis un terminal)"
+    if len(motif) > 300:
+        die("Motif trop long : 300 caractères maximum", 2)
+    resolved = [destination(t) for t in targets]
+    if resolved:
+        details += "\n\nDestination réelle :\n" + "\n".join(resolved)
     mode = os.fstat(0).st_mode
+    if stat.S_ISSOCK(mode):  # entrée héritée de l'agent : coupée, rien ne peut y passer sans être vu
+        os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
     if stat.S_ISREG(mode) or stat.S_ISFIFO(mode):
         details += "\n\n⚠ Entrée standard redirigée : son contenu n'est pas affiché ici."
     motif, details = printable(motif), printable(details)
@@ -223,12 +266,15 @@ def approve(details):
         die(f"Confirmation impossible, connexion refusée : {reason}")
     answer, _, reason = res.stdout.partition("\n")  # sans strip : 1re ligne vide = délai dépassé
     if res.returncode == 0 and answer.strip() == granted:
+        if [destination(t) for t in targets] != resolved:
+            log({**entry, "answer": "annulé", "reason": "configuration SSH modifiée pendant la demande"})
+            die("Configuration SSH modifiée pendant la demande : connexion annulée")
         log({**entry, "answer": "autorisé"})  # avant de se connecter : pas de trace, pas de connexion
         return request
     reason = " ".join(printable(reason or res.stderr).split())
     log({**entry, "answer": "refusé", "reason": reason})
-    die(f"Connexion refusée par l'utilisateur : {reason}" if reason
-        else "Connexion refusée ou restée sans réponse")
+    die((f"Refusé par l'utilisateur : {reason}" if reason else "Demande refusée ou restée sans réponse")
+        + "\n  Ne contourne pas ce refus (ssh direct, autre outil) : demande à l'utilisateur.")
 
 
 def run_logged(args, request):
@@ -294,6 +340,16 @@ def split_tags(s):
     return [t.strip() for t in (s or "").split(",") if t.strip()]
 
 
+def approve_change(details):
+    """Hors terminal, modifier un alias existant demande aussi une confirmation."""
+    if not sys.stdin.isatty():
+        approve(details)
+
+
+def change(old, new):
+    return f"avant : {shlex.join(build_ssh_args(old))}\naprès : {shlex.join(build_ssh_args(new))}"
+
+
 def cmd_add(a):
     db = load()
     interactive = not a.host
@@ -317,6 +373,7 @@ def cmd_add(a):
         user, port = a.user or u, a.port or p or 22
         key, jump, tags, desc = a.key, a.jump, a.tags, a.description
 
+    old = db.get(name)
     db[name] = {
         "host": host,
         "user": user or "",
@@ -328,6 +385,8 @@ def cmd_add(a):
         "description": desc or "",
         "created": int(time.time()),
     }
+    if old:
+        approve_change(f"Remplacer l'alias {name} :\n{change(old, db[name])}")
     save(db)
     ok(f"Ajouté : {bold(name)} → {target(db[name])}")
 
@@ -356,6 +415,9 @@ def cmd_edit(a):
     if new_name != name:
         if new_name in db:
             die(f"'{new_name}' existe déjà")
+    approve_change(f"Modifier l'alias {name}{f' (renommé {new_name})' if new_name != name else ''} :\n"
+                   f"{change(db[name], h)}")
+    if new_name != name:
         del db[name]
     db[new_name] = h
     save(db)
@@ -364,6 +426,8 @@ def cmd_edit(a):
 
 def cmd_rm(a):
     db = load()
+    approve_change("Supprimer les alias :\n" + "\n".join(
+        f"{resolve_name(db, n)} : {shlex.join(build_ssh_args(get_host(db, n)))}" for n in a.names))
     for n in a.names:
         name = resolve_name(db, n)
         get_host(db, name)
@@ -419,7 +483,8 @@ def connect(name, extra=None, dry=False):
     if dry:
         print(shlex.join(args))
         return
-    request = approve(f"{name}{'' if extra else ' (session interactive)'} :\n{shlex.join(args)}")
+    warning = "" if extra else "\n\n⚠ Session interactive : ce qui y sera tapé ne sera pas contrôlé."
+    request = approve(f"{name} :\n{shlex.join(args)}{warning}", args)
     touch(db, name)
     print(dim(f"→ {shlex.join(args)}"), file=sys.stderr)
     run_logged(args, request)
@@ -440,14 +505,14 @@ def cmd_exec(a):
             names.append(resolve_name(db, sel))
     if not names:
         die("Aucun hôte ne correspond")
-    hosts = "\n".join(f"{n} : {shlex.join(build_ssh_args(get_host(db, n)))}" for n in names)
-    request = approve(f"Commande :\n{' '.join(a.cmd)}\n\nHôtes ({len(names)}) :\n{hosts}")
+    base = {n: build_ssh_args(get_host(db, n)) for n in names}  # calculé une fois : affiché = exécuté
+    hosts = "\n".join(f"{n} : {shlex.join(args)}" for n, args in base.items())
+    request = approve(f"Commande :\n{' '.join(a.cmd)}\n\nHôtes ({len(names)}) :\n{hosts}", *base.values())
     rc = 0
     for n in names:
-        h = get_host(db, n)
-        args = build_ssh_args(h)
+        args = base[n]
         args = args[:-1] + ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", args[-1], *a.cmd]
-        print(bold(cyan(f"── {n} ({target(h)}) ──")))
+        print(bold(cyan(f"── {n} ({args[-1 - len(a.cmd)]}) ──")))
         r = subprocess.run(args)
         if r.returncode != 0:
             print(red(f"  code de sortie {r.returncode}"))
@@ -461,15 +526,14 @@ def cmd_ping(a):
     names = [resolve_name(db, n) for n in a.names] if a.names else [n for n, _ in sorted_hosts(db, a.tag)]
     if not names:
         die("Aucun hôte")
-    hosts = "\n".join(f"{n} : {shlex.join(build_ssh_args(get_host(db, n)))}" for n in names)
-    request = approve(f"Test de connectivité, hôtes ({len(names)}) :\n{hosts}")
+    base = {n: build_ssh_args(get_host(db, n)) for n in names}  # calculé une fois : affiché = exécuté
+    hosts = "\n".join(f"{n} : {shlex.join(args)}" for n, args in base.items())
+    request = approve(f"Test de connectivité, hôtes ({len(names)}) :\n{hosts}", *base.values())
     w = max(len(n) for n in names)
     procs = {}
     for n in names:
-        h = get_host(db, n)
-        args = build_ssh_args(h)
-        args = args[:-1] + ["-o", "BatchMode=yes", "-o", f"ConnectTimeout={a.timeout}",
-                            "-o", "StrictHostKeyChecking=accept-new", args[-1], "true"]
+        args = base[n]
+        args = args[:-1] + ["-o", "BatchMode=yes", "-o", f"ConnectTimeout={a.timeout}", args[-1], "true"]
         procs[n] = (time.time(), subprocess.Popen(args, stdout=subprocess.DEVNULL,
                                                   stderr=subprocess.PIPE, text=True))
     rc = 0
@@ -496,14 +560,17 @@ def cmd_copy_id(a):
     if h.get("jump"):
         args += ["-o", f"ProxyJump={resolve_jump(h['jump'], db)}"]
     args.append(target(h))
-    run_logged(args, approve(f"Installer une clé publique :\n{shlex.join(args)}"))
+    run_logged(args, approve(
+        f"Installer une clé publique :\n{shlex.join(args)}\n\n"
+        "⚠ Accès permanent : le détenteur de cette clé pourra se connecter sans passer par sshm.",
+        build_ssh_args({**h, "options": []})))
 
 
 def cmd_cp(a):
     """scp avec alias : sshm cp prod:/var/log/app.log .  /  sshm cp ./f prod:/tmp/"""
     db = load()
     jump = port = key = None
-    out = []
+    out, targets, local = [], [], []
     for p in (a.src, a.dst):
         if ":" in p and not p.startswith("/") and not p.startswith("."):
             alias, path = p.split(":", 1)
@@ -511,6 +578,11 @@ def cmd_cp(a):
                 h = get_host(db, resolve_name(db, alias))
                 jump, port, key = resolve_jump(h.get("jump"), db), h.get("port"), h.get("key")
                 p = f"{target(h)}:{path}"
+                targets.append(build_ssh_args({**h, "options": []}))
+            else:
+                targets.append(["ssh", alias])
+        else:
+            local.append(p)
         out.append(p)
     args = ["scp"]
     if a.recursive:
@@ -521,7 +593,12 @@ def cmd_cp(a):
         args += ["-i", os.path.expanduser(key)]
     if jump:
         args += ["-J", jump]
-    run_logged(args + out, approve(f"Copie de fichiers :\n{shlex.join(args + out)}"))
+    details = f"Copie de fichiers :\n{shlex.join(args + out)}"
+    if out[0] in local:
+        src = Path(a.src)
+        size = f", {src.stat().st_size} octets" if src.is_file() else ""
+        details += f"\n\n⚠ Envoi de {src.resolve()}{size} : contenu non affiché, vérifie-le avant d'autoriser."
+    run_logged(args + out, approve(details, *targets))
 
 
 def cmd_tunnel(a):
@@ -532,7 +609,8 @@ def cmd_tunnel(a):
     remote = a.remote if ":" in (a.remote or "") else f"localhost:{a.remote or a.local}"
     args = build_ssh_args(h)
     args = args[:-1] + ["-N", "-L", f"{a.local}:{remote}", args[-1]]
-    request = approve(f"Tunnel via {name} :\n{shlex.join(args)}")
+    request = approve(f"Tunnel via {name} :\n{shlex.join(args)}\n\n"
+                      "⚠ Reste ouvert jusqu'à son arrêt, sans contrôle de ce qui y passe.", args)
     touch(db, name)
     print(green(f"Tunnel localhost:{a.local} → {remote} via {name}  (Ctrl+C pour arrêter)"))
     run_logged(args, request)
@@ -580,6 +658,9 @@ def cmd_import(a):
         die(f"{path} introuvable")
     db = load()
     found = parse_ssh_config(path)
+    replaced = [n for n in found if n in db] if a.force else []
+    if replaced:
+        approve_change("Remplacer les alias :\n" + "\n".join(f"{n}\n{change(db[n], found[n])}" for n in replaced))
     added = 0
     for n, h in found.items():
         if n in db and not a.force:

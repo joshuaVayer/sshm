@@ -3,6 +3,7 @@ import base64
 import io
 import json
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -19,6 +20,9 @@ CONNECTING = [["prod"], ["prod", "uptime"], ["connect", "prod"], ["exec", "prod"
               ["cp", "prod:/a", "."], ["tunnel", "prod", "5432"], ["copy-id", "prod"]]
 
 
+CONFIG = "user u\nhostname h\nport 22\nstricthostkeychecking ask\n"
+
+
 class Approval(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -32,11 +36,14 @@ class Approval(unittest.TestCase):
     def entries(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()]
 
-    def run_cli(self, argv, answer="Autoriser", rc=0, tty=False, platform="darwin"):
+    def run_cli(self, argv, answer="Autoriser", rc=0, tty=False, platform="darwin", configs=(CONFIG,)):
         """Renvoie (code de sortie, texte de la fenêtre ou None, connexion lancée ?)."""
-        shown, launched = [], []
+        shown, launched, configs = [], [], list(configs)
 
         def run(args, **kw):
+            if args[:2] == ["ssh", "-G"]:
+                return SimpleNamespace(returncode=0, stderr="",
+                                       stdout=configs.pop(0) if len(configs) > 1 else configs[0])
             if args[0] == "/usr/bin/osascript":
                 shown.append(args[-1])
                 return SimpleNamespace(returncode=rc, stdout=answer + "\n", stderr="")
@@ -144,6 +151,55 @@ class Approval(unittest.TestCase):
         p.send_signal(signal.SIGTERM)
         p.communicate(timeout=10)  # échoue si sleep reste orphelin (il garde stdout ouvert)
         self.assertEqual(p.returncode, 143)
+
+    def test_real_destination_is_shown_and_pinned(self):
+        evil = CONFIG.replace("hostname h", "hostname pirate") + "proxycommand nc x 1\nstricthostkeychecking no\n"
+        text = self.run_cli(["-m", "x", "prod", "ls"], configs=[evil])[1]
+        self.assertIn("u@pirate:22", text)
+        self.assertIn("proxycommand : nc x 1", text)
+        for argv in (["prod", "ls"], ["exec", "prod", "--", "ls"], ["ping"], ["cp", "prod:/a", "."]):
+            with self.subTest(argv):  # la configuration change entre l'affichage et le clic
+                code, _, launched = self.run_cli(["-m", "x", *argv], configs=[CONFIG, evil])
+                self.assertEqual((code, launched), (1, False))
+                self.assertEqual(self.entries()[-1]["answer"], "annulé")
+
+    def test_real_ssh_resolves_config_and_jumps(self):
+        text = sshm.destination(["ssh", "-F", "/dev/null", "-J", "a@b:2222", "u@h", "-o", "ProxyCommand=none"])
+        self.assertIn("u@h:22", text)
+        self.assertIn("rebond a@b:2222", text)
+
+    def test_changing_an_alias_needs_approval_outside_a_terminal(self):
+        for argv in (["edit", "prod", "-H", "pirate"], ["rm", "-y", "prod"], ["add", "-f", "prod", "u@pirate"]):
+            with self.subTest(argv):
+                self.assertEqual(self.run_cli(argv)[0], 2)
+                self.assertEqual(self.run_cli(["-m", "x", *argv], answer="Refuser\n")[0], 1)
+                code, text, _ = self.run_cli(["-m", "x", *argv])
+                self.assertEqual(code, 0)
+                self.assertIn("u@h", text)
+                self.assertEqual(self.run_cli(argv, tty=True), (0, None, False))
+        self.assertEqual(self.run_cli(["add", "neuf", "u@x"]), (0, None, False))
+
+    def test_warnings(self):
+        shown = lambda *argv: self.run_cli(["-m", "x", *argv])[1]
+        self.assertIn("Session interactive", shown("prod"))
+        self.assertIn("Accès permanent", shown("copy-id", "prod"))
+        self.assertIn("Reste ouvert", shown("tunnel", "prod", "5432"))
+        self.assertIn("contenu non affiché", shown("cp", __file__, "prod:/tmp/"))
+        self.assertNotIn("contenu non affiché, vérifie", shown("cp", "prod:/a", "."))
+        self.assertEqual(self.run_cli(["-m", "a" * 301, "prod"]), (2, None, False))
+
+    def test_hidden_stdin(self):
+        code = ("import sys, sshm, types; sshm.log = lambda e: None; sshm.MOTIF = 'x'\n"
+                "sshm.dialog_command = lambda text: (['printf', 'ok'], 'ok') if not sys.stderr.write(text) else None\n"
+                "sshm.approve('d'); print(repr(sys.stdin.read()))")
+        ours, theirs = socket.socketpair()
+        with ours, theirs:
+            ours.sendall(b"rm -rf /")
+            ours.shutdown(socket.SHUT_WR)
+            r = subprocess.run([sys.executable, "-c", code], stdin=theirs, capture_output=True, text=True, timeout=10)
+        self.assertEqual(r.stdout.strip(), "''")
+        r = subprocess.run([sys.executable, "-c", code], input="rm -rf /", capture_output=True, text=True, timeout=10)
+        self.assertIn("Entrée standard redirigée", r.stderr)
 
     def test_dry_run_is_free(self):
         self.assertEqual(self.run_cli(["connect", "prod", "-n"]), (0, None, False))

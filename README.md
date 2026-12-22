@@ -47,10 +47,24 @@ explication du refus. Elles sont stockées dans `~/.config/sshm/log.jsonl` (chmo
 Les commandes y figurent en clair : évite d'y passer des mots de passe. Un agent qui
 tourne sous ton compte peut modifier ce fichier : c'est un historique, pas une preuve.
 
-### Limite
+La fenêtre affiche aussi la destination réelle calculée par `ssh -G` (`~/.ssh/config`,
+rebonds, `ProxyCommand`...), revérifiée après ton clic. Hors terminal, modifier,
+remplacer ou supprimer un alias existant demande la même confirmation.
 
-sshm ne contrôle que ce qui passe par lui. Un agent qui peut lancer
-`ssh` ou `scp` directement, ou modifier `sshm.py`, contourne la confirmation.
+## Sécurité : ce que sshm ne fait pas
+
+**sshm est un garde-fou, pas une barrière de sécurité.** Il arrête un agent qui joue
+le jeu, pas un agent qui cherche à le contourner. Un programme lancé sous ton compte peut :
+
+- appeler `ssh` directement avec tes clés, ou modifier `sshm.py`, `hosts.json` et le journal ;
+- simuler un clic ou une touche dans la fenêtre (sur Mac, avec la permission Accessibilité) ;
+- garder un accès après un seul accord : `copy-id`, tunnel ou session interactive.
+
+Le contenu d'un fichier envoyé par `cp` ou par l'entrée standard n'est pas affiché. Le
+motif est écrit par l'agent : fie-toi à la commande et à la destination.
+
+Pour une vraie barrière, protège tes clés par une validation à chaque utilisation
+(Touch ID, clé matérielle) et donne aux agents un compte serveur aux droits limités.
 
 ## Brancher un agent
 
@@ -99,7 +113,7 @@ sshm prod uptime                       # exécuter une commande
 sshm ls -t prod                        # lister par tag
 sshm show prod                         # détails + commande ssh générée
 sshm edit prod -p 22 --rename prod-old
-sshm ping -t prod                      # test de connectivité en parallèle
+sshm ping -t prod                      # test de connectivité en parallèle (serveurs déjà connus)
 sshm exec '#web,db' -- df -h           # commande sur plusieurs hôtes
 sshm cp prod:/var/log/app.log .        # scp avec alias
 sshm tunnel db 5432                    # localhost:5432 → db:5432
