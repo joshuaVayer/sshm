@@ -1,62 +1,58 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 480" role="img" aria-labelledby="t d">
   <title id="t">sshm : tes agents demandent, tu décides</title>
   <desc id="d">Un agent IA demande une connexion SSH avec un motif. Une fenêtre propose de refuser ou d'autoriser. Le serveur n'est joint qu'après autorisation.</desc>
+  <defs>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="12" cy="12" r="1" fill="#8fa3ad"/></pattern>
+    <radialGradient id="fade" cx=".7" cy=".5" r=".55"><stop offset="0" stop-color="#fff" stop-opacity=".42"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
+    <mask id="mask"><rect width="1200" height="480" fill="url(#fade)"/></mask>
+    <radialGradient id="halo"><stop offset="0" stop-color="#4de1ff" stop-opacity=".2"/><stop offset="1" stop-color="#4de1ff" stop-opacity="0"/></radialGradient>
+    <linearGradient id="in" gradientUnits="userSpaceOnUse" x1="64" y1="0" x2="600" y2="0"><stop offset="0" stop-color="#4de1ff" stop-opacity="0"/><stop offset="1" stop-color="#4de1ff"/></linearGradient>
+    <clipPath id="round"><rect width="1200" height="480" rx="16"/></clipPath>
+  </defs>
   <style>
     .m{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono",monospace}
     .s{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif}
   </style>
-  <rect width="1200" height="480" rx="20" fill="#14213d"/>
+  <g clip-path="url(#round)">
+    <rect width="1200" height="480" fill="#050607"/>
+    <rect width="1200" height="480" fill="url(#grid)" mask="url(#mask)"/>
+    <ellipse cx="820" cy="240" rx="430" ry="290" fill="url(#halo)"/>
 
-  <!-- logo : cadenas dont la serrure est une invite de commande -->
-  <g transform="translate(60 44)">
-    <path d="M20 44V30a24 24 0 0 1 48 0v14" fill="none" stroke="#f4f1e8" stroke-width="10"/>
-    <rect y="42" width="88" height="66" rx="12" fill="#ffb627"/>
-    <path d="M22 60l16 15-16 15M46 91h22" fill="none" stroke="#14213d" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
-  </g>
-  <text class="m" x="176" y="112" font-size="72" font-weight="700" fill="#f4f1e8">sshm</text>
-  <text class="s" x="178" y="150" font-size="25" fill="#b9c3d9">Tes agents IA demandent. Tu décides.</text>
+    <!-- logo : cadenas dont la serrure est une invite de commande -->
+    <g transform="translate(66 92)" fill="none" stroke-width="5" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M17 36V22L29 8h22l12 14v14" stroke="#f3f6f7"/>
+      <path d="M10 36h60l10 10v36l-10 10H10L0 82V46z" stroke="#f3f6f7"/>
+      <path d="M22 53l12 11-12 11M43 76h16" stroke="#4de1ff"/>
+    </g>
+    <text class="m" x="172" y="180" font-size="84" font-weight="600" letter-spacing="-3" fill="#f3f6f7">sshm</text>
+    <text class="s" x="64" y="250" font-size="29" font-weight="300" fill="#f3f6f7">Tes agents IA demandent.</text>
+    <text class="s" x="64" y="288" font-size="29" font-weight="300" fill="#4de1ff">Tu décides.</text>
 
-  <!-- liaisons -->
-  <path d="M370 322h50" stroke="#ffb627" stroke-width="5"/>
-  <path d="M414 312l14 10-14 10z" fill="#ffb627"/>
-  <path d="M850 322h64" stroke="#5fd39a" stroke-width="5" stroke-dasharray="11 9"/>
-  <path d="M910 312l14 10-14 10z" fill="#5fd39a"/>
+    <!-- signal : entre dans la demande, n'en sort qu'en pointillés -->
+    <path d="M64 344H600" stroke="url(#in)" stroke-width="2"/>
+    <path d="M1040 344h72" stroke="#7d8b92" stroke-width="2" stroke-dasharray="5 7"/>
+    <text class="m" x="64" y="384" font-size="18" fill="#a3b0b6"><tspan fill="#4de1ff">$</tspan> sshm -m "vérifier le disque" prod df -h</text>
 
-  <!-- agent -->
-  <rect x="60" y="222" width="310" height="200" rx="12" fill="#0b1428"/>
-  <text class="s" x="82" y="256" font-size="19" fill="#b9c3d9">Agent IA</text>
-  <g class="m" font-size="18" fill="#f4f1e8">
-    <text x="82" y="300"><tspan fill="#ffb627">$</tspan> sshm -m \</text>
-    <text x="102" y="330" fill="#ffd27a">"vérifier le disque" \</text>
-    <text x="102" y="360">prod df -h</text>
-    <text x="82" y="398" fill="#8c9abb">… en attente</text>
-  </g>
+    <!-- demande -->
+    <rect x="600" y="72" width="440" height="336" fill="#0b0e10" stroke="#2a3338"/>
+    <path d="M600 96V72h24M1016 72h24v24M1040 384v24h-24M624 408h-24v-24" fill="none" stroke="#4de1ff" stroke-width="3"/>
+    <circle cx="600" cy="344" r="5" fill="#4de1ff"/>
+    <text class="s" x="634" y="122" font-size="22" font-weight="600" fill="#f3f6f7">Demande de connexion</text>
+    <path d="M634 146h372" stroke="#2a3338"/>
+    <g font-size="18">
+      <g class="s" fill="#8d9aa1"><text x="634" y="186">Motif</text><text x="634" y="224">Serveur</text><text x="634" y="262">Commande</text></g>
+      <g class="m" fill="#f3f6f7"><text x="756" y="186">vérifier le disque</text><text x="756" y="224">prod</text><text x="756" y="262">df -h</text></g>
+    </g>
+    <rect x="634" y="318" width="178" height="52" fill="none" stroke="#56636a" stroke-width="1.5"/>
+    <rect x="828" y="318" width="178" height="52" fill="#4de1ff"/>
+    <g class="s" font-size="18" font-weight="600" text-anchor="middle">
+      <text x="723" y="350" fill="#f3f6f7">Refuser</text>
+      <text x="917" y="350" fill="#050607">Autoriser</text>
+    </g>
 
-  <!-- demande -->
-  <rect x="430" y="196" width="420" height="252" rx="16" fill="#f4f1e8"/>
-  <text class="s" x="458" y="238" font-size="22" font-weight="700" fill="#14213d">Demande de connexion</text>
-  <g font-size="18" fill="#14213d">
-    <text class="s" x="458" y="282" fill="#56617d">Motif</text>
-    <text class="s" x="574" y="282">vérifier le disque</text>
-    <text class="s" x="458" y="314" fill="#56617d">Serveur</text>
-    <text class="s" x="574" y="314">prod</text>
-    <text class="s" x="458" y="346" fill="#56617d">Commande</text>
-    <text class="m" x="574" y="346">df -h</text>
+    <!-- serveur -->
+    <g fill="#050607" stroke="#a3b0b6" stroke-width="2"><path d="M1112 316h40v16h-40zM1112 336h40v16h-40zM1112 356h40v16h-40z"/></g>
+    <path d="M1119 324h5M1119 344h5M1119 364h5" stroke="#4de1ff" stroke-width="3"/>
+    <text class="m" x="1132" y="398" font-size="17" text-anchor="middle" fill="#a3b0b6">prod</text>
   </g>
-  <rect x="458" y="378" width="174" height="46" rx="9" fill="none" stroke="#14213d" stroke-width="2"/>
-  <rect x="648" y="378" width="174" height="46" rx="9" fill="#17683f"/>
-  <g class="s" font-size="19" font-weight="600" text-anchor="middle">
-    <text x="545" y="407" fill="#14213d">Refuser</text>
-    <text x="735" y="407" fill="#fff">Autoriser</text>
-  </g>
-
-  <!-- serveur -->
-  <g fill="#2a3b63">
-    <rect x="930" y="232" width="210" height="50" rx="9"/>
-    <rect x="930" y="292" width="210" height="50" rx="9"/>
-    <rect x="930" y="352" width="210" height="50" rx="9"/>
-  </g>
-  <g fill="#5fd39a"><circle cx="956" cy="257" r="7"/><circle cx="956" cy="317" r="7"/><circle cx="956" cy="377" r="7"/></g>
-  <path d="M1040 257h76M1040 317h76M1040 377h76" stroke="#8c9abb" stroke-width="5" stroke-linecap="round" stroke-dasharray="1 15"/>
-  <text class="m" x="1035" y="434" font-size="19" text-anchor="middle" fill="#b9c3d9">prod</text>
 </svg>
