@@ -22,6 +22,13 @@ toi    →  une fenêtre affiche le motif, le serveur et la commande exacte
 
 Les hôtes sont enregistrés dans `~/.config/sshm/hosts.json` (chmod 600).
 
+## Démo
+
+[![Démo : la demande « rm -rf /var/log » d'un agent est refusée avec une explication](assets/demo.jpg)](assets/demo.mp4)
+
+[▶ Voir la vidéo (24 s, avec le son)](assets/demo.mp4). La fenêtre y est stylisée : la vraie est
+une boîte de dialogue du système.
+
 ## Demande de connexion
 
 Tout ce qui ouvre une connexion (`connect`, sélecteur, `exec`, `ping`, `cp`,
@@ -139,4 +146,5 @@ python3 -m unittest
 
 ## Licence
 
-[MIT](LICENSE)
+[MIT](LICENSE), sauf la musique de la vidéo de démo : Sascha Ende, [ende.app](https://ende.app),
+[CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
