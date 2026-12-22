@@ -14,6 +14,7 @@ _sshm() {
     'ls:lister les hôtes' 'show:détails d un hôte' 'connect:se connecter'
     'ping:tester la connectivité' 'exec:exécuter une commande' 'cp:copier via scp'
     'tunnel:port forwarding' 'copy-id:installer sa clé publique'
+    'log:journal des demandes'
     'import:importer ~/.ssh/config' 'export:exporter au format ssh config'
   )
   if (( CURRENT == 2 )); then

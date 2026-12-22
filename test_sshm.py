@@ -1,8 +1,14 @@
 """python3 -m unittest — aucune connexion réelle, aucune fenêtre."""
 import base64
 import io
+import json
+import signal
+import subprocess
+import sys
+import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -14,6 +20,18 @@ CONNECTING = [["prod"], ["prod", "uptime"], ["connect", "prod"], ["exec", "prod"
 
 
 class Approval(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.log = Path(tmp.name) / "log.jsonl"
+        for name, value in (("CONFIG_DIR", Path(tmp.name)), ("LOG_FILE", self.log)):
+            patcher = mock.patch.object(sshm, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def entries(self):
+        return [json.loads(line) for line in self.log.read_text().splitlines()]
+
     def run_cli(self, argv, answer="Autoriser", rc=0, tty=False, platform="darwin"):
         """Renvoie (code de sortie, texte de la fenêtre ou None, connexion lancée ?)."""
         shown, launched = [], []
@@ -31,7 +49,7 @@ class Approval(unittest.TestCase):
 
         def popen(args, **kw):
             launched.append(args)
-            return SimpleNamespace(communicate=lambda: ("", ""), returncode=0)
+            return SimpleNamespace(communicate=lambda: ("", ""), wait=lambda: 0, returncode=0)
 
         sshm.MOTIF = ""
         code = 0
@@ -39,10 +57,10 @@ class Approval(unittest.TestCase):
                 mock.patch.object(sshm, "save"), \
                 mock.patch.object(sshm.subprocess, "run", run), \
                 mock.patch.object(sshm.subprocess, "Popen", popen), \
-                mock.patch.object(sshm.os, "execvp", lambda f, args: launched.append(args)), \
+                mock.patch.object(sshm.signal, "signal"), \
                 mock.patch.object(sshm.sys, "platform", platform), \
                 mock.patch.object(sshm.sys, "stdin", SimpleNamespace(isatty=lambda: tty)), \
-                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as self.err:
             try:
                 sshm.main(argv)
             except SystemExit as e:
@@ -83,6 +101,49 @@ class Approval(unittest.TestCase):
         # limite Windows : 32767 caractères par ligne de commande
         with mock.patch.object(sshm.sys, "platform", "linux"):
             self.assertLess(len(" ".join(sshm.dialog_command("é" * 3000)[0])), 32767)
+
+    def test_refusal_reason_reaches_agent_and_log(self):
+        for platform, answer in (("darwin", "Refuser\nutilise la préprod"), ("linux", "7\nutilise la préprod")):
+            with self.subTest(platform):
+                code, _, launched = self.run_cli(["-m", "x", "prod", "ls"], answer=answer, platform=platform)
+                self.assertEqual((code, launched), (1, False))
+                self.assertIn("utilise la préprod", self.err.getvalue())
+                self.assertEqual(self.entries()[-1]["reason"], "utilise la préprod")
+        # le texte saisi ne peut pas valoir autorisation
+        self.assertFalse(self.run_cli(["-m", "x", "prod"], answer="Refuser\nAutoriser")[2])
+        self.assertFalse(self.run_cli(["-m", "x", "prod"], answer="\nAutoriser")[2])
+
+    def test_log(self):
+        for argv in CONNECTING:
+            with self.subTest(argv):
+                self.run_cli(["-m", "raison", *argv])
+                asked, done = self.entries()[-2:]
+                self.assertEqual((asked["answer"], asked["motif"]), ("autorisé", "raison"))
+                self.assertEqual(done, {"id": asked["id"], "exit": 0})
+        self.assertEqual(self.log.stat().st_mode & 0o777, 0o600)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            sshm.main(["log", "-n", "1"])
+        self.assertIn("raison", out.getvalue())
+        self.assertEqual(out.getvalue().count("autorisé"), 1)
+
+    def test_no_log_no_connection(self):
+        with mock.patch.object(sshm, "log", side_effect=OSError):
+            with self.assertRaises(OSError):
+                self.run_cli(["-m", "x", "prod"])
+
+    def test_exit_code_and_signal_forwarding(self):
+        code = "import sys, sshm; sshm.log = print; sshm.run_logged(sys.argv[1:], 1)"
+        start = lambda script: subprocess.Popen([sys.executable, "-c", code, "sh", "-c", script],
+                                                stdout=subprocess.PIPE, text=True)
+        p = start("exit 3")
+        p.communicate(timeout=10)
+        self.assertEqual(p.returncode, 3)
+        p = start("echo ready; exec sleep 30")
+        p.stdout.readline()
+        p.send_signal(signal.SIGTERM)
+        p.communicate(timeout=10)  # échoue si sleep reste orphelin (il garde stdout ouvert)
+        self.assertEqual(p.returncode, 143)
 
     def test_dry_run_is_free(self):
         self.assertEqual(self.run_cli(["connect", "prod", "-n"]), (0, None, False))

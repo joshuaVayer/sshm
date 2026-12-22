@@ -12,15 +12,17 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 CONFIG_DIR = Path(os.environ.get("SSHM_HOME", Path.home() / ".config" / "sshm"))
 DB_FILE = CONFIG_DIR / "hosts.json"
+LOG_FILE = CONFIG_DIR / "log.jsonl"
 SSH_CONFIG = Path.home() / ".ssh" / "config"
 
 FIELDS = ["host", "user", "port", "key", "jump", "tags", "options", "description"]
@@ -149,53 +151,115 @@ APPROVAL_TIMEOUT = 110  # sous les 120 s de délai par défaut des agents
 DIALOG = f"""on run argv
 activate
 set r to display dialog (item 1 of argv) with title "sshm — demande de connexion" ¬
-    buttons {{"Refuser", "Autoriser"}} default button "Refuser" cancel button "Refuser" ¬
+    buttons {{"Refuser", "Autoriser"}} default button "Refuser" default answer "" ¬
     with icon caution giving up after {APPROVAL_TIMEOUT}
-return button returned of r
+return (button returned of r) & linefeed & (text returned of r)
 end run"""
 # shortcut: chemin WSL par défaut, à adapter si [automount] root est changé dans /etc/wsl.conf
 POWERSHELL = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
 
 
 def dialog_command(text):
-    """Commande qui ouvre la fenêtre, et la sortie qui vaut autorisation."""
+    """Commande qui ouvre la fenêtre, et la 1re ligne de sortie qui vaut autorisation.
+
+    Les lignes suivantes portent l'explication éventuelle du refus.
+    """
     if sys.platform == "darwin":
         return ["/usr/bin/osascript", "-e", DIALOG, text], "Autoriser"
     # WSL : le texte passe en base64, il ne peut donc pas injecter de PowerShell
     b64 = base64.b64encode(f"{text}\n\nAutoriser cette connexion ?".encode("utf-16-le")).decode()
     # 4404 = Oui/Non (4) + icône attention (48) + « Non » par défaut (256) + premier plan (4096)
     script = ("$ProgressPreference = 'SilentlyContinue'; "
+              "[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false; "
               f"$t = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('{b64}')); "
-              f"(New-Object -ComObject WScript.Shell).Popup($t, {APPROVAL_TIMEOUT}, "
-              "'sshm - demande de connexion', 4404)")
+              f"$r = (New-Object -ComObject WScript.Shell).Popup($t, {APPROVAL_TIMEOUT}, "
+              "'sshm - demande de connexion', 4404); $r; "
+              "if ($r -eq 7) { Add-Type -AssemblyName Microsoft.VisualBasic; "  # 7 = Non
+              "[Microsoft.VisualBasic.Interaction]::InputBox("
+              "'Explication pour le demandeur (facultatif)', 'sshm - refus') }")
     encoded = base64.b64encode(script.encode("utf-16-le")).decode()
     return [POWERSHELL, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], "6"  # 6 = Oui
 
 
+def printable(text):
+    """Rend visibles les caractères de contrôle et d'inversion de texte."""
+    return "".join(ch if ch.isprintable() or ch == "\n" else ascii(ch)[1:-1] for ch in text)
+
+
+def log(entry):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    fd = os.open(LOG_FILE, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
 def approve(details):
-    """Bloque tant que l'utilisateur n'a pas cliqué « Autoriser » ; tout autre cas = refus."""
+    """Bloque tant que l'utilisateur n'a pas cliqué « Autoriser » ; tout autre cas = refus.
+
+    Renvoie l'identifiant de la demande dans le journal.
+    """
     motif = " ".join(MOTIF.split())  # une seule ligne : le motif ne peut pas imiter la suite du texte
     if not motif:
         if not sys.stdin.isatty():
             die('Motif obligatoire : sshm -m "<pourquoi cette connexion>" <commande sshm...>', 2)
         motif = "(aucun, lancé depuis un terminal)"
-    text = f"Motif : {motif}\n\n{details}"
     mode = os.fstat(0).st_mode
     if stat.S_ISREG(mode) or stat.S_ISFIFO(mode):
-        text += "\n\n⚠ Entrée standard redirigée : son contenu n'est pas affiché ici."
-    # rend visibles les caractères de contrôle et d'inversion de texte
-    text = "".join(ch if ch.isprintable() or ch == "\n" else ascii(ch)[1:-1] for ch in text)
+        details += "\n\n⚠ Entrée standard redirigée : son contenu n'est pas affiché ici."
+    motif, details = printable(motif), printable(details)
+    text = f"Motif : {motif}\n\n{details}"
     if len(text) > 3000 or text.count("\n") > 40:
         die("Demande trop longue pour être relue : découpe la commande ou réduis les hôtes", 2)
     print(dim("… en attente de confirmation manuelle"), file=sys.stderr)
-    cmd, granted = dialog_command(text)
+    cmd, granted = dialog_command(f"{text}\n\nEn cas de refus, tu peux expliquer pourquoi.")
+    request = time.time_ns()
+    entry = {"id": request, "motif": motif, "details": details}
     try:
-        res = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+        res = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
                              errors="replace", timeout=APPROVAL_TIMEOUT + 5)
     except (OSError, subprocess.TimeoutExpired) as e:
-        die(f"Confirmation impossible, connexion refusée : {e}")
-    if res.returncode != 0 or res.stdout.strip() != granted:
-        die(f"Connexion non autorisée. {res.stderr.strip()}")
+        reason = str(e) if isinstance(e, OSError) else "délai dépassé"
+        log({**entry, "answer": "impossible", "reason": reason})
+        die(f"Confirmation impossible, connexion refusée : {reason}")
+    answer, _, reason = res.stdout.partition("\n")  # sans strip : 1re ligne vide = délai dépassé
+    if res.returncode == 0 and answer.strip() == granted:
+        log({**entry, "answer": "autorisé"})  # avant de se connecter : pas de trace, pas de connexion
+        return request
+    reason = " ".join(printable(reason or res.stderr).split())
+    log({**entry, "answer": "refusé", "reason": reason})
+    die(f"Connexion refusée par l'utilisateur : {reason}" if reason
+        else "Connexion refusée ou restée sans réponse")
+
+
+def run_logged(args, request):
+    """Lance la commande, journalise son code de sortie et quitte avec ce code."""
+    p = subprocess.Popen(args)
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):  # ne pas laisser ssh orphelin
+        signal.signal(sig, lambda s, _: p.send_signal(s))
+    rc = p.wait()
+    rc = 128 - rc if rc < 0 else rc
+    log({"id": request, "exit": rc})
+    sys.exit(rc)
+
+
+def cmd_log(a):
+    requests = {}
+    if LOG_FILE.exists():
+        for line in LOG_FILE.read_text().splitlines():
+            e = json.loads(line)
+            requests.setdefault(e["id"], {}).update(e)
+    if not requests:
+        print(dim("Aucune demande enregistrée."))
+    for e in list(requests.values())[-a.number:]:
+        when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(e["id"] / 1e9))
+        answer = e.get("answer", "?")
+        code = f" (code {e['exit']})" if "exit" in e else ""
+        print(f"{bold(when)}  {(green if answer == 'autorisé' else red)(answer)}{code}  {e.get('motif', '')}")
+        for line in e.get("details", "").splitlines():
+            if line:
+                print(dim(f"    {line}"))
+        if e.get("reason"):
+            print(yellow(f"    → {e['reason']}"))
 
 
 # ── Commandes ────────────────────────────────────────────────────────────────
@@ -355,10 +419,10 @@ def connect(name, extra=None, dry=False):
     if dry:
         print(shlex.join(args))
         return
-    approve(f"{name}{'' if extra else ' (session interactive)'} :\n{shlex.join(args)}")
+    request = approve(f"{name}{'' if extra else ' (session interactive)'} :\n{shlex.join(args)}")
     touch(db, name)
     print(dim(f"→ {shlex.join(args)}"), file=sys.stderr)
-    os.execvp("ssh", args)
+    run_logged(args, request)
 
 
 def cmd_connect(a):
@@ -377,7 +441,7 @@ def cmd_exec(a):
     if not names:
         die("Aucun hôte ne correspond")
     hosts = "\n".join(f"{n} : {shlex.join(build_ssh_args(get_host(db, n)))}" for n in names)
-    approve(f"Commande :\n{' '.join(a.cmd)}\n\nHôtes ({len(names)}) :\n{hosts}")
+    request = approve(f"Commande :\n{' '.join(a.cmd)}\n\nHôtes ({len(names)}) :\n{hosts}")
     rc = 0
     for n in names:
         h = get_host(db, n)
@@ -388,6 +452,7 @@ def cmd_exec(a):
         if r.returncode != 0:
             print(red(f"  code de sortie {r.returncode}"))
             rc = r.returncode
+    log({"id": request, "exit": rc})
     sys.exit(rc)
 
 
@@ -397,7 +462,7 @@ def cmd_ping(a):
     if not names:
         die("Aucun hôte")
     hosts = "\n".join(f"{n} : {shlex.join(build_ssh_args(get_host(db, n)))}" for n in names)
-    approve(f"Test de connectivité, hôtes ({len(names)}) :\n{hosts}")
+    request = approve(f"Test de connectivité, hôtes ({len(names)}) :\n{hosts}")
     w = max(len(n) for n in names)
     procs = {}
     for n in names:
@@ -407,14 +472,17 @@ def cmd_ping(a):
                             "-o", "StrictHostKeyChecking=accept-new", args[-1], "true"]
         procs[n] = (time.time(), subprocess.Popen(args, stdout=subprocess.DEVNULL,
                                                   stderr=subprocess.PIPE, text=True))
+    rc = 0
     for n, (t0, p) in procs.items():
         _, err = p.communicate()
         ms = int((time.time() - t0) * 1000)
         if p.returncode == 0:
             print(f"{n.ljust(w)}  {green('● en ligne')}  {dim(f'{ms} ms')}")
         else:
+            rc = 1
             reason = (err.strip().splitlines() or ["?"])[-1]
             print(f"{n.ljust(w)}  {red('● injoignable')}  {dim(reason[:80])}")
+    log({"id": request, "exit": rc})
 
 
 def cmd_copy_id(a):
@@ -428,8 +496,7 @@ def cmd_copy_id(a):
     if h.get("jump"):
         args += ["-o", f"ProxyJump={resolve_jump(h['jump'], db)}"]
     args.append(target(h))
-    approve(f"Installer une clé publique :\n{shlex.join(args)}")
-    os.execvp("ssh-copy-id", args)
+    run_logged(args, approve(f"Installer une clé publique :\n{shlex.join(args)}"))
 
 
 def cmd_cp(a):
@@ -454,8 +521,7 @@ def cmd_cp(a):
         args += ["-i", os.path.expanduser(key)]
     if jump:
         args += ["-J", jump]
-    approve(f"Copie de fichiers :\n{shlex.join(args + out)}")
-    os.execvp("scp", args + out)
+    run_logged(args + out, approve(f"Copie de fichiers :\n{shlex.join(args + out)}"))
 
 
 def cmd_tunnel(a):
@@ -466,10 +532,10 @@ def cmd_tunnel(a):
     remote = a.remote if ":" in (a.remote or "") else f"localhost:{a.remote or a.local}"
     args = build_ssh_args(h)
     args = args[:-1] + ["-N", "-L", f"{a.local}:{remote}", args[-1]]
-    approve(f"Tunnel via {name} :\n{shlex.join(args)}")
+    request = approve(f"Tunnel via {name} :\n{shlex.join(args)}")
     touch(db, name)
     print(green(f"Tunnel localhost:{a.local} → {remote} via {name}  (Ctrl+C pour arrêter)"))
-    os.execvp("ssh", args)
+    run_logged(args, request)
 
 
 # ── Import / export ~/.ssh/config ────────────────────────────────────────────
@@ -660,6 +726,7 @@ HELP = f"""{bold('sshm')} — gestionnaire de connexions SSH  (v{VERSION})
   sshm cp <src> <dst>          scp avec alias (ex. prod:/var/log/x.log .)
   sshm tunnel <nom> <port_local> [hôte:port_distant]
   sshm copy-id <nom>           installer ta clé publique sur l'hôte
+  sshm log [-n 20]             journal des demandes de connexion
   sshm import [~/.ssh/config]  importer depuis la config SSH
   sshm export [-t tag]         générer un bloc ~/.ssh/config
 
@@ -748,6 +815,10 @@ def build_parser():
     sp.add_argument("name")
     sp.add_argument("-i", "--key")
     sp.set_defaults(fn=cmd_copy_id)
+
+    sp = sub.add_parser("log")
+    sp.add_argument("-n", "--number", type=int, default=20)
+    sp.set_defaults(fn=cmd_log)
 
     sp = sub.add_parser("import")
     sp.add_argument("file", nargs="?", default=str(SSH_CONFIG))
