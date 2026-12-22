@@ -190,14 +190,14 @@ class Approval(unittest.TestCase):
 
     def test_hidden_stdin(self):
         code = ("import sys, sshm, types; sshm.log = lambda e: None; sshm.MOTIF = 'x'\n"
-                "sshm.dialog_command = lambda text: (['printf', 'ok'], 'ok') if not sys.stderr.write(text) else None\n"
+                "sshm.dialog_command = lambda text: (['printf', 'ok'], 'ok') if sys.stderr.write(text) else None\n"
                 "sshm.approve('d'); print(repr(sys.stdin.read()))")
         ours, theirs = socket.socketpair()
         with ours, theirs:
             ours.sendall(b"rm -rf /")
             ours.shutdown(socket.SHUT_WR)
             r = subprocess.run([sys.executable, "-c", code], stdin=theirs, capture_output=True, text=True, timeout=10)
-        self.assertEqual(r.stdout.strip(), "''")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "''"), r.stderr)
         r = subprocess.run([sys.executable, "-c", code], input="rm -rf /", capture_output=True, text=True, timeout=10)
         self.assertIn("Entrée standard redirigée", r.stderr)
 
