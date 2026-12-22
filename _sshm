@@ -1,0 +1,31 @@
+#compdef sshm
+# Autocomplétion zsh pour sshm
+
+_sshm_hosts() {
+  local -a hosts
+  hosts=(${(f)"$(sshm ls -q 2>/dev/null)"})
+  _describe 'hôte' hosts
+}
+
+_sshm() {
+  local -a cmds
+  cmds=(
+    'add:ajouter un hôte' 'edit:modifier un hôte' 'rm:supprimer un hôte'
+    'ls:lister les hôtes' 'show:détails d un hôte' 'connect:se connecter'
+    'ping:tester la connectivité' 'exec:exécuter une commande' 'cp:copier via scp'
+    'tunnel:port forwarding' 'copy-id:installer sa clé publique'
+    'import:importer ~/.ssh/config' 'export:exporter au format ssh config'
+  )
+  if (( CURRENT == 2 )); then
+    _describe 'commande' cmds
+    _sshm_hosts
+    return
+  fi
+  case $words[2] in
+    edit|e|rm|remove|del|show|info|connect|c|go|ping|tunnel|fwd|copy-id|exec|x) _sshm_hosts ;;
+    cp|scp) _alternative 'hosts:hôte:_sshm_hosts' 'files:fichier:_files' ;;
+    import) _files ;;
+  esac
+}
+
+_sshm "$@"

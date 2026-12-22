@@ -1,0 +1,92 @@
+"""python3 -m unittest — aucune connexion réelle, aucune fenêtre."""
+import base64
+import io
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from types import SimpleNamespace
+from unittest import mock
+
+import sshm
+
+DB = {"prod": {"host": "h", "user": "u", "port": 22}}
+CONNECTING = [["prod"], ["prod", "uptime"], ["connect", "prod"], ["exec", "prod", "--", "ls"], ["ping"],
+              ["cp", "prod:/a", "."], ["tunnel", "prod", "5432"], ["copy-id", "prod"]]
+
+
+class Approval(unittest.TestCase):
+    def run_cli(self, argv, answer="Autoriser", rc=0, tty=False, platform="darwin"):
+        """Renvoie (code de sortie, texte de la fenêtre ou None, connexion lancée ?)."""
+        shown, launched = [], []
+
+        def run(args, **kw):
+            if args[0] == "/usr/bin/osascript":
+                shown.append(args[-1])
+                return SimpleNamespace(returncode=rc, stdout=answer + "\n", stderr="")
+            if args[0] == sshm.POWERSHELL:
+                script = base64.b64decode(args[-1]).decode("utf-16-le")
+                shown.append(base64.b64decode(script.split("'")[3]).decode("utf-16-le"))
+                return SimpleNamespace(returncode=rc, stdout=answer + "\n", stderr="")
+            launched.append(args)
+            return SimpleNamespace(returncode=0)
+
+        def popen(args, **kw):
+            launched.append(args)
+            return SimpleNamespace(communicate=lambda: ("", ""), returncode=0)
+
+        sshm.MOTIF = ""
+        code = 0
+        with mock.patch.object(sshm, "load", lambda: {k: dict(v) for k, v in DB.items()}), \
+                mock.patch.object(sshm, "save"), \
+                mock.patch.object(sshm.subprocess, "run", run), \
+                mock.patch.object(sshm.subprocess, "Popen", popen), \
+                mock.patch.object(sshm.os, "execvp", lambda f, args: launched.append(args)), \
+                mock.patch.object(sshm.sys, "platform", platform), \
+                mock.patch.object(sshm.sys, "stdin", SimpleNamespace(isatty=lambda: tty)), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            try:
+                sshm.main(argv)
+            except SystemExit as e:
+                code = e.code
+        return code, (shown or [None])[0], bool(launched)
+
+    def test_every_connecting_command_is_gated(self):
+        for argv in CONNECTING:
+            with self.subTest(argv):
+                self.assertEqual(self.run_cli(argv), (2, None, False))  # sans motif
+                self.assertEqual(self.run_cli(["-m", " \n", *argv]), (2, None, False))
+                self.assertFalse(self.run_cli(["-m", "x", *argv], answer="", rc=1)[2])  # refus
+                self.assertFalse(self.run_cli(["-m", "x", *argv], answer="")[2])  # délai dépassé
+                code, text, launched = self.run_cli(["-m", "raison", *argv])
+                self.assertTrue(launched)
+                self.assertEqual(code, 0)
+                self.assertIn("Motif : raison", text)
+                self.assertIn("u@h", text)
+
+    def test_terminal_still_needs_the_click(self):
+        self.assertFalse(self.run_cli(["prod"], answer="", rc=1, tty=True)[2])
+        self.assertIn("(aucun", self.run_cli(["prod"], tty=True)[1])
+
+    def test_text_cannot_mislead(self):
+        text = self.run_cli(["-m", "ok\n\nCommande : ls", "prod", "rm\u202e x"])[1]
+        self.assertIn("Motif : ok Commande : ls\n", text)
+        self.assertIn("\\u202e", text)
+        self.assertEqual(self.run_cli(["-m", "x", "prod", "a" * 4000]), (2, None, False))
+
+    def test_wsl(self):
+        argv = ["-m", "l'été", "prod", "echo '; exit 6 #"]
+        for answer, expected in (("6", True), ("7", False), ("-1", False), ("", False)):
+            with self.subTest(answer):
+                _, text, launched = self.run_cli(argv, answer=answer, platform="linux")
+                self.assertEqual(launched, expected)
+                self.assertIn("Motif : l'été", text)
+                self.assertIn("; exit 6 #", text)
+        # limite Windows : 32767 caractères par ligne de commande
+        with mock.patch.object(sshm.sys, "platform", "linux"):
+            self.assertLess(len(" ".join(sshm.dialog_command("é" * 3000)[0])), 32767)
+
+    def test_dry_run_is_free(self):
+        self.assertEqual(self.run_cli(["connect", "prod", "-n"]), (0, None, False))
+
+
+if __name__ == "__main__":
+    unittest.main()
