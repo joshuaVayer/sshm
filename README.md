@@ -1,3 +1,5 @@
+![sshm : un agent IA demande une connexion avec un motif, tu refuses ou tu autorises](assets/banner.svg)
+
 # sshm : gestionnaire SSH orienté agents IA
 
 Laisse tes agents IA (Claude Code, Codex, etc.) travailler sur tes serveurs en
